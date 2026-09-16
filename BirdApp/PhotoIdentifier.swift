@@ -108,8 +108,11 @@ final class PhotoIdentifier {
     // species from another continent, and both signals live in this same process.
     var recentlyHeardProvider: (() -> [String: Date])?
 
-    private var visionModel: VNCoreMLModel?          // AIY Birds V1, worldwide
-    private var iberianModel: VNCoreMLModel?         // Create ML, ~390 Iberian species
+    // The models themselves live on `classifier`; these say which ones loaded.
+    private var hasWorldwideModel = false            // AIY Birds V1, worldwide
+    private(set) var hasIberianModel = false         // Create ML, ~390 Iberian species
+    private let classifier = PhotoClassifier()
+    private var modelsLoaded: Task<Void, Never>?
     private var locationFilter: LocationFilter?
 
     // Parallel to the model's class labels; nil where a species has no BirdNET
@@ -121,8 +124,7 @@ final class PhotoIdentifier {
     private let backgroundLabel = "__background__"
     private let maxCandidates = 3
 
-    var isReady: Bool { visionModel != nil || iberianModel != nil }
-    var hasIberianModel: Bool { iberianModel != nil }
+    var isReady: Bool { hasWorldwideModel || hasIberianModel }
 
     // MARK: - Setup
 
@@ -158,11 +160,18 @@ final class PhotoIdentifier {
             locationFilter = LocationFilter(weightsPath: weightsPath)
         }
 
-        visionModel = Self.loadModel(at: modelPath)
-        iberianModel = Self.loadModel(at: iberianModelPath)
+        // Loading Core ML models is slow, so it happens on the classifier; `identify`
+        // waits for it. Chained so two quick reconfigurations can't finish out of order.
+        let previous = modelsLoaded
+        modelsLoaded = Task { [weak self, classifier] in
+            await previous?.value
+            let loaded = await classifier.load(worldwide: modelPath, iberian: iberianModelPath)
+            self?.hasWorldwideModel = loaded.worldwide
+            self?.hasIberianModel = loaded.iberian
+        }
     }
 
-    private static func loadModel(at path: String?) -> VNCoreMLModel? {
+    nonisolated fileprivate static func loadModel(at path: String?) -> VNCoreMLModel? {
         guard let path else { return nil }
         do {
             let config = MLModelConfiguration()
@@ -195,23 +204,24 @@ final class PhotoIdentifier {
             && (-9.8...4.4).contains(coordinate.longitude)
     }
 
-    private func model(for coordinate: CLLocationCoordinate2D?) -> (VNCoreMLModel, Bool)? {
+    // `true` for the Iberian model, `false` for the worldwide one, nil if neither loaded.
+    private func model(for coordinate: CLLocationCoordinate2D?) -> Bool? {
         let preference = ModelChoice(
             rawValue: UserDefaults.standard.string(forKey: Self.modelPreferenceKey) ?? "") ?? .automatic
 
         switch preference {
         case .iberian:
-            if let iberianModel { return (iberianModel, true) }
+            if hasIberianModel { return true }
         case .worldwide:
             break
         case .automatic:
-            if let iberianModel, Self.isIberian(coordinate) { return (iberianModel, true) }
+            if hasIberianModel, Self.isIberian(coordinate) { return true }
         }
         // Fall back to the worldwide model — also the path taken when the Iberian
         // model was never bundled. If only the Iberian one is present, use it
         // rather than refusing to identify anything.
-        if let visionModel { return (visionModel, false) }
-        return iberianModel.map { ($0, true) }
+        if hasWorldwideModel { return false }
+        return hasIberianModel ? true : nil
     }
 
     // MARK: - Identification
@@ -226,7 +236,8 @@ final class PhotoIdentifier {
     func identify(_ image: UIImage, region: CGRect? = nil, metadata: PhotoMetadata = PhotoMetadata()) async {
         let coordinate = metadata.coordinate ?? locationProvider?()
         let takenAt = metadata.date ?? Date()
-        guard let (activeModel, iberian) = model(for: coordinate) else {
+        await modelsLoaded?.value
+        guard let iberian = model(for: coordinate) else {
             phase = .failed(NSLocalizedString("Photo model not available", comment: ""))
             return
         }
@@ -244,43 +255,9 @@ final class PhotoIdentifier {
 
         let orientation = Self.cgOrientation(image.imageOrientation)
 
-        // Vision work is not cheap — keep it off the main actor.
-        let outcome = await Task.detached(priority: .userInitiated) { [backgroundLabel] in
-            let cropped = region.map { Self.crop(cgImage, to: $0) }
-                ?? Self.cropToSubject(cgImage, orientation: orientation)
-            let request = VNCoreMLRequest(model: activeModel)
-            request.imageCropAndScaleOption = .centerCrop
-
-            let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                return Outcome(error: error.localizedDescription)
-            }
-            guard let observations = request.results as? [VNClassificationObservation] else {
-                return Outcome(error: nil, crop: cropped)
-            }
-            // Keep a deeper slice than we will ever show: the location filter and
-            // the audio prior re-rank this pool, and a species the user just heard
-            // is worth rescuing from 8th place. Trimmed back to `maxCandidates`
-            // once the re-ranking is done.
-            let ranked = observations
-                .sorted { $0.confidence > $1.confidence }
-                .prefix(Self.rerankPool)
-                .map { (identifier: $0.identifier, confidence: Double($0.confidence)) }
-            let isBackground = ranked.first?.identifier == backgroundLabel
-            // Underscores are stripped only after `__background__` has been
-            // filtered out — normalising first would mangle it into "  background  "
-            // and the "no bird here" answer would never fire. The Iberian model's
-            // classes are directory names ("Turdus_merula"); AIY uses spaces.
-            return Outcome(error: nil,
-                           crop: cropped,
-                           ranked: ranked
-                               .filter { $0.identifier != backgroundLabel }
-                               .map { (identifier: $0.identifier.replacingOccurrences(of: "_", with: " "),
-                                       confidence: $0.confidence) },
-                           background: isBackground)
-        }.value
+        // Vision work is not cheap — it runs on the classifier actor, off the main one.
+        let outcome = await classifier.classify(cgImage, region: region, orientation: orientation,
+                                                iberian: iberian, backgroundLabel: backgroundLabel)
 
         analysedImage = outcome.crop.map { UIImage(cgImage: $0) }
 
@@ -324,7 +301,7 @@ final class PhotoIdentifier {
         usedManualRegion = false
     }
 
-    private struct Outcome: Sendable {
+    fileprivate struct Outcome: Sendable {
         var error: String?
         var crop: CGImage?
         var ranked: [(identifier: String, confidence: Double)] = []
@@ -423,7 +400,7 @@ final class PhotoIdentifier {
     // Strength at age zero: a species heard seconds ago doubles its score.
     private static let fusionBoost = 1.0
     // Read inside the detached Vision task, hence not on the main actor.
-    nonisolated private static let rerankPool = 10
+    nonisolated fileprivate static let rerankPool = 10
 
     // Confidence floors: below `minimumTop` we claim nothing rather than show a
     // near-random species; alternatives need more than noise to be worth listing.
@@ -441,7 +418,7 @@ final class PhotoIdentifier {
     // landscape shot gets drowned out. Vision's objectness saliency finds the
     // subject; we crop to a padded square around it before classifying.
     // Falls back to the original image when nothing salient is found.
-    nonisolated private static func cropToSubject(_ image: CGImage,
+    nonisolated fileprivate static func cropToSubject(_ image: CGImage,
                                                   orientation: CGImagePropertyOrientation) -> CGImage {
         let request = VNGenerateObjectnessBasedSaliencyImageRequest()
         let handler = VNImageRequestHandler(cgImage: image, orientation: orientation, options: [:])
@@ -475,7 +452,7 @@ final class PhotoIdentifier {
     // reason `cropToSubject` does it: `.centerCrop` would otherwise shave the
     // long side of a rectangle off, cutting the tail or the beak the user was
     // careful to include.
-    nonisolated private static func crop(_ image: CGImage, to region: CGRect) -> CGImage {
+    nonisolated fileprivate static func crop(_ image: CGImage, to region: CGRect) -> CGImage {
         let width = CGFloat(image.width), height = CGFloat(image.height)
         let rect = CGRect(x: region.minX * width, y: region.minY * height,
                           width: region.width * width, height: region.height * height)
@@ -500,5 +477,59 @@ final class PhotoIdentifier {
         case .rightMirrored: .rightMirrored
         @unknown default: .up
         }
+    }
+}
+
+// Owns the Vision models. `VNCoreMLModel` isn't Sendable, so rather than share the
+// main actor's copies with a detached task, they are loaded and only ever used here.
+private actor PhotoClassifier {
+    private var worldwide: VNCoreMLModel?
+    private var iberian: VNCoreMLModel?
+
+    func load(worldwide worldwidePath: String?, iberian iberianPath: String?) -> (worldwide: Bool, iberian: Bool) {
+        worldwide = PhotoIdentifier.loadModel(at: worldwidePath)
+        iberian = PhotoIdentifier.loadModel(at: iberianPath)
+        return (worldwide != nil, iberian != nil)
+    }
+
+    func classify(_ cgImage: CGImage, region: CGRect?, orientation: CGImagePropertyOrientation,
+                  iberian useIberian: Bool, backgroundLabel: String) -> PhotoIdentifier.Outcome {
+        guard let model = useIberian ? iberian : worldwide else {
+            return PhotoIdentifier.Outcome(error: NSLocalizedString("Photo model not available", comment: ""))
+        }
+        let cropped = region.map { PhotoIdentifier.crop(cgImage, to: $0) }
+            ?? PhotoIdentifier.cropToSubject(cgImage, orientation: orientation)
+        let request = VNCoreMLRequest(model: model)
+        request.imageCropAndScaleOption = .centerCrop
+
+        let handler = VNImageRequestHandler(cgImage: cropped, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return PhotoIdentifier.Outcome(error: error.localizedDescription)
+        }
+        guard let observations = request.results as? [VNClassificationObservation] else {
+            return PhotoIdentifier.Outcome(error: nil, crop: cropped)
+        }
+        // Keep a deeper slice than we will ever show: the location filter and
+        // the audio prior re-rank this pool, and a species the user just heard
+        // is worth rescuing from 8th place. Trimmed back to `maxCandidates`
+        // once the re-ranking is done.
+        let ranked = observations
+            .sorted { $0.confidence > $1.confidence }
+            .prefix(PhotoIdentifier.rerankPool)
+            .map { (identifier: $0.identifier, confidence: Double($0.confidence)) }
+        let isBackground = ranked.first?.identifier == backgroundLabel
+        // Underscores are stripped only after `__background__` has been
+        // filtered out — normalising first would mangle it into "  background  "
+        // and the "no bird here" answer would never fire. The Iberian model's
+        // classes are directory names ("Turdus_merula"); AIY uses spaces.
+        return PhotoIdentifier.Outcome(error: nil,
+                                       crop: cropped,
+                                       ranked: ranked
+                                           .filter { $0.identifier != backgroundLabel }
+                                           .map { (identifier: $0.identifier.replacingOccurrences(of: "_", with: " "),
+                                                   confidence: $0.confidence) },
+                                       background: isBackground)
     }
 }

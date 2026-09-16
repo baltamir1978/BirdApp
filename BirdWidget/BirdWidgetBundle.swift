@@ -28,11 +28,11 @@ struct BirdProvider: TimelineProvider {
                   image: nil)
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (BirdEntry) -> Void) {
+    func getSnapshot(in context: Context, completion: @escaping @Sendable (BirdEntry) -> Void) {
         Task { completion(await makeEntry()) }
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<BirdEntry>) -> Void) {
+    func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<BirdEntry>) -> Void) {
         Task { completion(Timeline(entries: [await makeEntry()], policy: .never)) }
     }
 

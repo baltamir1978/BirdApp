@@ -29,8 +29,11 @@ class AudioAnalyzer {
 
     private let engine = AVAudioEngine()
     private let birdNet = BirdNETAnalyzer()
-    private let analysisQueue = DispatchQueue(label: "bird.analysis", qos: .userInitiated)
-    private let targetSampleRate: Double = 48_000
+    private nonisolated static let targetSampleRate: Double = 48_000
+    // Microphone samples, in capture order, from the audio thread to `analysisTask`.
+    private var samples: AsyncStream<[Float]>.Continuation?
+    private var analysisTask: Task<Void, Never>?
+    private var setupTask: Task<Void, Never>?
 
     // Interruption handling (phone calls, Siri, another audio app) so background
     // listening survives them instead of dying silently.
@@ -43,60 +46,74 @@ class AudioAnalyzer {
     init() {
         interruptionObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
-                self?.handleInterruption(note)
+                guard let info = note.userInfo,
+                      let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                let options = (info[AVAudioSessionInterruptionOptionKey] as? UInt)
+                    .map { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
+                // `queue: .main` — delivered on the main thread, which the closure type doesn't say.
+                MainActor.assumeIsolated { self?.handleInterruption(type, options: options) }
             }
     }
 
-    deinit {
+    isolated deinit {
         if let interruptionObserver { NotificationCenter.default.removeObserver(interruptionObserver) }
     }
 
     // MARK: - Configuration
 
     func configure(modelPath: String?, labelsPath: String?, localizedLabelsPath: String? = nil, weightsPath: String? = nil) {
-        birdNet.locationProvider = locationProvider
-        birdNet.setup(modelPath: modelPath, labelsPath: labelsPath,
-                      localizedLabelsPath: localizedLabelsPath, weightsPath: weightsPath)
-        birdNet.onDetections = { [weak self] candidates in
-            guard let self else { return }
-            let coord = self.locationProvider?()
-            let detections = candidates.map { c -> BirdDetection in
-                var d = BirdDetection(commonName: c.common,
-                                      scientificName: c.scientific,
-                                      confidence: c.confidence,
-                                      coordinate: coord)
-                d.localizedName = c.localized   // native common name from the localized labels
-                return d
-            }
-            DispatchQueue.main.async {
-                self.phase = .listening   // a confirmed result; the card takes over the UI
-                self.onDetections?(detections)
-            }
-        }
-
-        // Live pipeline feedback (all delivered on the analysis queue).
-        birdNet.onAnalyzing = { [weak self] in
-            DispatchQueue.main.async {
-                guard let self, self.isListening else { return }
-                self.phase = .analyzing
-            }
-        }
-        birdNet.onThinking = { [weak self] name, confidence in
-            DispatchQueue.main.async {
-                guard let self, self.isListening else { return }
-                self.lastThinkingAt = Date()
-                self.phase = .thinking(name: name, confidence: confidence)
-            }
-        }
-        birdNet.onIdleWindow = { [weak self] in
-            DispatchQueue.main.async {
-                guard let self, self.isListening else { return }
-                // Don't clobber a very recent "thinking" hint with a single quiet
-                // window — only fall back to plain listening once it's gone stale.
-                if Date().timeIntervalSince(self.lastThinkingAt) > 2.5 {
-                    self.phase = .listening
+        // Live pipeline feedback arrives on the analyzer's executor; everything here
+        // hops to the main queue before touching state.
+        let callbacks = BirdNETAnalyzer.Callbacks(
+            onDetections: { [weak self] candidates in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let coord = self.locationProvider?()
+                    let detections = candidates.map { c -> BirdDetection in
+                        var d = BirdDetection(commonName: c.common,
+                                              scientificName: c.scientific,
+                                              confidence: c.confidence,
+                                              coordinate: coord)
+                        d.localizedName = c.localized   // native common name from the localized labels
+                        return d
+                    }
+                    self.phase = .listening   // a confirmed result; the card takes over the UI
+                    self.onDetections?(detections)
                 }
-            }
+            },
+            onAnalyzing: { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self, self.isListening else { return }
+                    self.phase = .analyzing
+                }
+            },
+            onThinking: { [weak self] name, confidence in
+                DispatchQueue.main.async {
+                    guard let self, self.isListening else { return }
+                    self.lastThinkingAt = Date()
+                    self.phase = .thinking(name: name, confidence: confidence)
+                }
+            },
+            onIdleWindow: { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self, self.isListening else { return }
+                    // Don't clobber a very recent "thinking" hint with a single quiet
+                    // window — only fall back to plain listening once it's gone stale.
+                    if Date().timeIntervalSince(self.lastThinkingAt) > 2.5 {
+                        self.phase = .listening
+                    }
+                }
+            })
+
+        // Loading the Core ML model is slow, so it happens on the analyzer, not here.
+        // Chained so two quick reconfigurations can't finish out of order.
+        let previous = setupTask
+        setupTask = Task { [birdNet] in
+            await previous?.value
+            await birdNet.setup(modelPath: modelPath, labelsPath: labelsPath,
+                                localizedLabelsPath: localizedLabelsPath, weightsPath: weightsPath,
+                                callbacks: callbacks)
         }
     }
 
@@ -104,11 +121,9 @@ class AudioAnalyzer {
 
     func startListening() {
         guard !isListening else { return }
-        AVAudioApplication.requestRecordPermission { [weak self] granted in
-            DispatchQueue.main.async {
-                if granted { self?.startEngine() }
-                else { self?.errorMessage = NSLocalizedString("Microphone access denied. Enable it in Settings.", comment: "") }
-            }
+        Task {
+            if await AVAudioApplication.requestRecordPermission() { startEngine() }
+            else { errorMessage = NSLocalizedString("Microphone access denied. Enable it in Settings.", comment: "") }
         }
     }
 
@@ -116,6 +131,7 @@ class AudioAnalyzer {
         cancelBackgroundStop()
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        endSampleStream()
         try? AVAudioSession.sharedInstance().setActive(false)
         isListening = false
         audioLevel = 0
@@ -140,10 +156,8 @@ class AudioAnalyzer {
 
     // MARK: - Interruptions
 
-    private func handleInterruption(_ note: Notification) {
-        guard let info = note.userInfo,
-              let raw = info[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+    private func handleInterruption(_ type: AVAudioSession.InterruptionType,
+                                    options opts: AVAudioSession.InterruptionOptions) {
         switch type {
         case .began:
             // Something took the audio session (a call, Siri, another app).
@@ -151,13 +165,12 @@ class AudioAnalyzer {
                 wasListeningBeforeInterruption = true
                 engine.inputNode.removeTap(onBus: 0)
                 engine.stop()
+                endSampleStream()
                 isListening = false
                 phase = .idle
             }
         case .ended:
             // Resume only if the system says we may and we were listening before.
-            let opts = (info[AVAudioSessionInterruptionOptionKey] as? UInt)
-                .map { AVAudioSession.InterruptionOptions(rawValue: $0) } ?? []
             if wasListeningBeforeInterruption, opts.contains(.shouldResume) {
                 wasListeningBeforeInterruption = false
                 startEngine()
@@ -177,7 +190,7 @@ class AudioAnalyzer {
             // bird song — equivalent to whoBIRD's UNPROCESSED audio source.
             let unprocessed = UserDefaults.standard.bool(forKey: "unprocessed_audio")
             try session.setCategory(.record, mode: unprocessed ? .measurement : .default)
-            try session.setPreferredSampleRate(targetSampleRate)
+            try session.setPreferredSampleRate(Self.targetSampleRate)
             try session.setActive(true)
             // Prefer the built-in mic over Bluetooth/accessory inputs.
             if let builtIn = session.availableInputs?.first(where: { $0.portType == .builtInMic }) {
@@ -197,11 +210,23 @@ class AudioAnalyzer {
 
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard let targetFormat = AVAudioFormat(standardFormatWithSampleRate: targetSampleRate, channels: 1) else { return }
+        guard let targetFormat = AVAudioFormat(standardFormatWithSampleRate: Self.targetSampleRate, channels: 1) else { return }
 
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            self?.handleBuffer(buffer, inputFormat: inputFormat, targetFormat: targetFormat)
+        let (stream, continuation) = AsyncStream.makeStream(of: [Float].self)
+        samples = continuation
+        let setup = setupTask
+        analysisTask = Task { [weak self, birdNet] in
+            await setup?.value
+            for await chunk in stream {
+                let coordinate = self?.locationProvider?()
+                await birdNet.analyze(samples: chunk, coordinate: coordinate)
+            }
         }
+
+        let tap = Self.makeTap(inputFormat: inputFormat, targetFormat: targetFormat, samples: continuation) { [weak self] rms in
+            DispatchQueue.main.async { self?.audioLevel = rms }
+        }
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat, block: tap)
 
         do {
             try engine.start()
@@ -211,33 +236,45 @@ class AudioAnalyzer {
         } catch {
             errorMessage = error.localizedDescription
             inputNode.removeTap(onBus: 0)
+            endSampleStream()
         }
+    }
+
+    // Lets `analysisTask` drain what was already captured, then end.
+    private func endSampleStream() {
+        samples?.finish()
+        samples = nil
+        analysisTask = nil
     }
 
     // MARK: - Buffer Processing
 
-    private func handleBuffer(_ buffer: AVAudioPCMBuffer, inputFormat: AVAudioFormat, targetFormat: AVAudioFormat) {
-        let buf: AVAudioPCMBuffer?
-        if inputFormat.sampleRate == targetSampleRate && inputFormat.channelCount == 1 {
-            buf = buffer
-        } else {
-            buf = convert(buffer: buffer, from: inputFormat, to: targetFormat)
-        }
-        guard let converted = buf else { return }
-
-        // Update VU meter
-        if let data = converted.floatChannelData?[0] {
+    // Built outside the main actor on purpose: AVAudioEngine calls the tap on its own
+    // audio thread, and a closure written inside main-actor code would be main-actor
+    // isolated — and trap at runtime the first time the engine called it.
+    private nonisolated static func makeTap(inputFormat: AVAudioFormat, targetFormat: AVAudioFormat,
+                                            samples: AsyncStream<[Float]>.Continuation,
+                                            level: @escaping @Sendable (Float) -> Void) -> AVAudioNodeTapBlock {
+        return { buffer, _ in
+            let buf: AVAudioPCMBuffer?
+            if inputFormat.sampleRate == targetSampleRate && inputFormat.channelCount == 1 {
+                buf = buffer
+            } else {
+                buf = convert(buffer: buffer, from: inputFormat, to: targetFormat)
+            }
+            guard let converted = buf, let data = converted.floatChannelData?[0] else { return }
             let count = Int(converted.frameLength)
-            let rms = sqrt(UnsafeBufferPointer(start: data, count: count).map { $0 * $0 }.reduce(0, +) / Float(max(count, 1)))
-            DispatchQueue.main.async { [weak self] in self?.audioLevel = rms }
-        }
+            let chunk = Array(UnsafeBufferPointer(start: data, count: count))
 
-        analysisQueue.async { [weak self] in
-            self?.birdNet.analyze(buffer: converted)
+            // Update VU meter
+            let rms = sqrt(chunk.map { $0 * $0 }.reduce(0, +) / Float(max(count, 1)))
+            level(rms)
+
+            samples.yield(chunk)
         }
     }
 
-    private func convert(buffer: AVAudioPCMBuffer, from src: AVAudioFormat, to dst: AVAudioFormat) -> AVAudioPCMBuffer? {
+    private nonisolated static func convert(buffer: AVAudioPCMBuffer, from src: AVAudioFormat, to dst: AVAudioFormat) -> AVAudioPCMBuffer? {
         guard let converter = AVAudioConverter(from: src, to: dst) else { return nil }
         let ratio = dst.sampleRate / src.sampleRate
         let outFrames = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio))

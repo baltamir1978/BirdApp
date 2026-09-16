@@ -25,7 +25,7 @@ import Foundation
 // Soft filtering follows whoBIRD: the raw probability is mapped to a stepped
 // score, blended 50/50 with the annual maximum (helps migratory birds), and
 // later combined multiplicatively with the acoustic confidence.
-final class LocationFilter {
+nonisolated final class LocationFilter {
 
     private let W1: [Float], b1: [Float]   // [256×144]
     private let W2: [Float], b2: [Float]   // [512×256]

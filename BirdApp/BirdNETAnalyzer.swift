@@ -13,22 +13,30 @@ import CoreLocation
 //
 // Model inputs:  mel_spec_1 [1, 96, 511, 1] + mel_spec_2 [1, 96, 511, 1]
 // Model output:  classifierOutput [1, N]  — raw logits per species (apply sigmoid)
-final class BirdNETAnalyzer: NSObject {
+//
+// An actor so that `setup` (a model swap from the UI) can never land in the middle
+// of a window being classified. Callbacks run on the actor's executor; hop to the
+// main actor to touch UI state.
+actor BirdNETAnalyzer {
 
     typealias Candidate = (common: String, scientific: String, localized: String?, confidence: Double)
 
-    // Emits the ranked list of candidates above threshold (best first).
-    var onDetections: (([Candidate]) -> Void)?
-    var locationProvider: (() -> CLLocationCoordinate2D?)?
-    private(set) var usingRealModel = false
+    struct Callbacks: Sendable {
+        // Emits the ranked list of candidates above threshold (best first).
+        var onDetections: (@Sendable ([Candidate]) -> Void)?
+        // Live pipeline feedback for the UI's "what is the model doing" indicator.
+        // `onAnalyzing`  — a window cleared the gates and is going through the model.
+        // `onThinking`   — best guess so far, still below the confidence threshold.
+        // `onIdleWindow` — a window was rejected (silence/clip) or produced nothing.
+        var onAnalyzing: (@Sendable () -> Void)?
+        var onThinking: (@Sendable (_ name: String, _ confidence: Double) -> Void)?
+        var onIdleWindow: (@Sendable () -> Void)?
+    }
 
-    // Live pipeline feedback for the UI's "what is the model doing" indicator.
-    // `onAnalyzing`  — a window cleared the gates and is going through the model.
-    // `onThinking`   — best guess so far, still below the confidence threshold.
-    // `onIdleWindow` — a window was rejected (silence/clip) or produced nothing.
-    var onAnalyzing: (() -> Void)?
-    var onThinking: ((_ name: String, _ confidence: Double) -> Void)?
-    var onIdleWindow: (() -> Void)?
+    private var callbacks = Callbacks()
+    private var usingRealModel = false
+    // The GPS fix for the window being analysed, handed in with its samples.
+    private var coordinate: CLLocationCoordinate2D?
 
     private var classifier: MLModel?
     private var labels: [String] = []
@@ -46,7 +54,9 @@ final class BirdNETAnalyzer: NSObject {
 
     // MARK: - Setup
 
-    func setup(modelPath: String?, labelsPath: String?, localizedLabelsPath: String? = nil, weightsPath: String? = nil) {
+    func setup(modelPath: String?, labelsPath: String?, localizedLabelsPath: String? = nil, weightsPath: String? = nil,
+               callbacks: Callbacks) {
+        self.callbacks = callbacks
         classifier = nil
         usingRealModel = false
         accumulator = []
@@ -91,9 +101,8 @@ final class BirdNETAnalyzer: NSObject {
 
     // MARK: - Analysis
 
-    func analyze(buffer: AVAudioPCMBuffer) {
-        guard let data = buffer.floatChannelData?[0] else { return }
-        let samples = Array(UnsafeBufferPointer(start: data, count: Int(buffer.frameLength)))
+    func analyze(samples: [Float], coordinate: CLLocationCoordinate2D?) {
+        self.coordinate = coordinate
         accumulator.append(contentsOf: samples)
 
         while accumulator.count >= windowSize {
@@ -103,9 +112,10 @@ final class BirdNETAnalyzer: NSObject {
             if usingRealModel {
                 runInference(on: window)
             } else {
-                mockIdentifier.identify(samples: window) { [weak self] detection in
+                let onDetections = callbacks.onDetections
+                mockIdentifier.identify(samples: window) { detection in
                     guard let d = detection else { return }
-                    self?.onDetections?([(d.commonName, d.scientificName, nil, d.confidence)])
+                    onDetections?([(d.commonName, d.scientificName, nil, d.confidence)])
                 }
             }
         }
@@ -119,11 +129,11 @@ final class BirdNETAnalyzer: NSObject {
         let d = UserDefaults.standard
 
         // Signal-quality gates (run on raw audio, before the expensive model).
-        if d.bool(forKey: "clip_gate"), Self.isClipped(samples) { onIdleWindow?(); return }
-        if d.bool(forKey: "signal_gate"), !Self.hasBirdSignal(samples) { onIdleWindow?(); return }
+        if d.bool(forKey: "clip_gate"), Self.isClipped(samples) { callbacks.onIdleWindow?(); return }
+        if d.bool(forKey: "signal_gate"), !Self.hasBirdSignal(samples) { callbacks.onIdleWindow?(); return }
 
         // A window worth classifying — tell the UI the model is working on it.
-        onAnalyzing?()
+        callbacks.onAnalyzing?()
 
         // Optional high-pass — removes low-frequency noise (traffic, wind, hum)
         // before BirdNET's per-window min-max normalisation.
@@ -167,7 +177,7 @@ final class BirdNETAnalyzer: NSObject {
         // whoBIRD-style soft location/season filter.
         let influence = Float(d.double(forKey: "location_filter_influence"))
         var metaScores: [Float]? = nil
-        if influence > 0, let filter = locationFilter, let coord = locationProvider?() {
+        if influence > 0, let filter = locationFilter, let coord = coordinate {
             filter.update(lat: coord.latitude, lon: coord.longitude, date: Date())
             if filter.metaScores.count == count { metaScores = filter.metaScores }
         }
@@ -218,13 +228,13 @@ final class BirdNETAnalyzer: NSObject {
                 let localized = best < localizedCommon.count ? localizedCommon[best] : nil
                 let name = localized?.isEmpty == false ? localized!
                          : (parts.count > 1 ? parts[1] : label)
-                onThinking?(name, Double(scores[best]))
+                callbacks.onThinking?(name, Double(scores[best]))
             } else {
-                onIdleWindow?()
+                callbacks.onIdleWindow?()
             }
             return
         }
-        onDetections?(candidates)
+        callbacks.onDetections?(candidates)
     }
 
     private static func average(_ history: [[Float]], count: Int) -> [Float] {

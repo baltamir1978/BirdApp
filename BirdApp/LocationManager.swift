@@ -50,7 +50,7 @@ extension LocationManager: CLLocationManagerDelegate {
         Task { @MainActor [weak self] in
             self?.authorizationStatus = status
             if status == .authorizedWhenInUse || status == .authorizedAlways {
-                manager.startUpdatingLocation()
+                self?.manager.startUpdatingLocation()
             }
         }
     }

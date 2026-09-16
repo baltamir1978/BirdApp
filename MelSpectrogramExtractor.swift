@@ -23,7 +23,7 @@ import Foundation
 //
 // Filterbanks are loaded from filterbank1.bin / filterbank2.bin (the exact
 // matrices extracted from the BirdNET model, verified byte-identical).
-struct MelSpectrogramExtractor {
+nonisolated struct MelSpectrogramExtractor {
 
     private let numMelBins: Int = 96
     private let numFrames: Int  = 511

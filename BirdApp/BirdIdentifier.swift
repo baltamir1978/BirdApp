@@ -6,7 +6,7 @@ import Foundation
 //   2. Add the .mlpackage to the Xcode project
 //   3. Compute a mel spectrogram from `samples` at 48 kHz
 //   4. Run model prediction and map the top result to a BirdDetection
-class BirdIdentifier {
+nonisolated final class BirdIdentifier: Sendable {
 
     private let knownBirds: [(common: String, scientific: String)] = [
         ("American Robin", "Turdus migratorius"),
@@ -21,7 +21,7 @@ class BirdIdentifier {
         ("Great Tit", "Parus major"),
     ]
 
-    func identify(samples: [Float], completion: @escaping (BirdDetection?) -> Void) {
+    func identify(samples: [Float], completion: @escaping @Sendable (BirdDetection?) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
             let threshold = UserDefaults.standard.double(forKey: "confidence_threshold")
             let effectiveThreshold = threshold == 0 ? 0.7 : threshold

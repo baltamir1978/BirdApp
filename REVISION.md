@@ -12,6 +12,17 @@ App de identificación de aves por canto con inferencia **en el dispositivo** (B
 - Cambios menores sin commitear: `xcschememanagement.plist` y `xcshareddata/` sin trackear.
 - 5 commits; historial corto pero coherente.
 
+## Migración a Swift 6 (16/09/2026)
+
+`SWIFT_VERSION = 6.0` en los tres targets; compila sin avisos con Xcode 27. La concurrencia estricta destapó carreras reales, ya corregidas:
+
+- **`BirdNETAnalyzer` es ahora un `actor`.** Con el aislamiento por defecto del proyecto quedaba en el actor principal, pero `analyze` corría en `analysisQueue`, y `setup` (cambio de modelo desde Ajustes) podía caer a mitad de una ventana. Las muestras del micrófono llegan en orden por un `AsyncStream<[Float]>`, y la posición GPS se lee en el actor principal y viaja con cada trozo, en vez de leer `LocationManager` desde un hilo de fondo.
+- **El *tap* de `AVAudioEngine` se construye fuera del actor principal** (`AudioAnalyzer.makeTap`). Escrito dentro, heredaría ese aislamiento y en Swift 6 la app se cerraría la primera vez que el motor de audio lo llamara.
+- **La clasificación de fotos va en su propio actor** (`PhotoClassifier`): `VNCoreMLModel` no es `Sendable` y se compartía con un `Task.detached`. Los modelos se cargan ahí, así que tampoco bloquean ya la interfaz al arrancar; `identify` espera a que estén.
+- **Fuga en `BirdSongPlayer`**: el observador de fin de reproducción capturaba `self` con fuerza y retenía el reproductor hasta llamar a `stop()`.
+
+Sin verificar en dispositivo: escucha continua (incluida la interrupción por llamada), identificación por foto con ambos modelos y el botón Stop del widget.
+
 ## Hallazgos importantes
 
 ### ⚠️ 1. Archivos grandes en Git → usar Git LFS

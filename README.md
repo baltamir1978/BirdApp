@@ -23,8 +23,8 @@ App de iOS que identifica aves **por su canto y por foto**, con todos los modelo
 
 ## Requisitos
 
-- Xcode 15 o superior
-- iOS 17.0+
+- Xcode 26 o superior (modo de lenguaje Swift 6; probado con Xcode 27)
+- iOS 26.5+
 - Dispositivo real recomendado (el simulador no tiene micrófono ni cámara fiables)
 
 ## Instalación

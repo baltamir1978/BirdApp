@@ -3,12 +3,12 @@ import CoreLocation
 
 // How a bird was identified. Optional on `BirdDetection` so history saved before
 // photo identification existed still decodes — a missing value means audio.
-enum DetectionSource: String, Codable {
+nonisolated enum DetectionSource: String, Codable {
     case audio
     case photo
 }
 
-struct BirdDetection: Identifiable, Codable {
+nonisolated struct BirdDetection: Identifiable, Codable {
     let id: UUID
     var commonName: String
     var scientificName: String

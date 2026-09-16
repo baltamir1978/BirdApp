@@ -70,8 +70,10 @@ final class BirdSongPlayer {
         self.player = player
 
         endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { _ in
-                Task { @MainActor [weak self] in self?.stop() }
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                // Weak here, not just in an inner closure: NotificationCenter keeps this
+                // block until `stop()` removes it, so a strong capture kept the player alive.
+                MainActor.assumeIsolated { self?.stop() }
             }
 
         player.play()

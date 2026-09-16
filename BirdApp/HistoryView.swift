@@ -309,12 +309,7 @@ struct DetectionDetailView: View {
             let location = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
             if #available(iOS 26.0, *) {
                 guard let request = MKReverseGeocodingRequest(location: location) else { return }
-                let items = try? await withCheckedThrowingContinuation { (cont: CheckedContinuation<[MKMapItem], Error>) in
-                    request.getMapItems { items, error in
-                        if let error { cont.resume(throwing: error) }
-                        else { cont.resume(returning: items ?? []) }
-                    }
-                }
+                let items = try? await request.mapItems
                 if let reps = items?.first?.addressRepresentations {
                     placeName = reps.cityWithContext ?? reps.cityName
                 }

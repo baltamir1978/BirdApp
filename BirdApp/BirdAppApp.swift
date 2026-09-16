@@ -9,7 +9,7 @@ import SwiftUI
 
 // C-compatible Darwin callback: a "Stop" tapped in the widget (a separate
 // process) fires this; we re-post it as a normal Notification ContentView observes.
-private func birdStopDarwinCallback(_ center: CFNotificationCenter?,
+nonisolated private func birdStopDarwinCallback(_ center: CFNotificationCenter?,
                                     _ observer: UnsafeMutableRawPointer?,
                                     _ name: CFNotificationName?,
                                     _ object: UnsafeRawPointer?,
@@ -27,7 +27,7 @@ struct BirdAppApp: App {
             CFNotificationCenterGetDarwinNotifyCenter(),
             nil,
             birdStopDarwinCallback,
-            birdStopDarwinName,
+            birdStopDarwinName as CFString,
             nil,
             .deliverImmediately)
 

@@ -11,15 +11,15 @@ extension Notification.Name {
 
 // Cross-process (Darwin) signal so a "Stop" tapped in the widget can reach the
 // running app, which lives in a different process from the widget extension.
-let birdStopDarwinName = "Altamirano.BirdApp.stopListening" as CFString
+let birdStopDarwinName = "Altamirano.BirdApp.stopListening"
 
 /// Siri / widget / Shortcuts: open the app and start identifying birds. The mic
 /// can't run reliably from a cold background intent, so this opens the app; the
 /// running app starts listening on the `.startBirdListening` signal.
 struct StartListeningIntent: AppIntent {
-    static var title: LocalizedStringResource = "Identify a Bird"
-    static var description = IntentDescription("Open the app and start listening to identify the birds around you.")
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Identify a Bird"
+    static let description = IntentDescription("Open the app and start listening to identify the birds around you.")
+    static let openAppWhenRun = true
 
     @MainActor
     func perform() async throws -> some IntentResult {
@@ -31,16 +31,16 @@ struct StartListeningIntent: AppIntent {
 /// Widget "Stop" — runs without opening the app. Updates the shared state (so the
 /// widget reflects it immediately) and pings the app to stop if it's running.
 struct StopListeningIntent: AppIntent {
-    static var title: LocalizedStringResource = "Stop Listening"
-    static var description = IntentDescription("Stop identifying birds.")
-    static var openAppWhenRun = false
+    static let title: LocalizedStringResource = "Stop Listening"
+    static let description = IntentDescription("Stop identifying birds.")
+    static let openAppWhenRun = false
 
     @MainActor
     func perform() async throws -> some IntentResult {
         BirdWidgetData.setListening(false)
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
-            CFNotificationName(birdStopDarwinName),
+            CFNotificationName(birdStopDarwinName as CFString),
             nil, nil, true)
         return .result()
     }
