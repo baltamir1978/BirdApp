@@ -4,6 +4,12 @@ name: TestFlight
 # Se lanza a mano: Actions → TestFlight → Run workflow.
 on:
   workflow_dispatch:
+    inputs:
+      mac:
+        description: Tipo de Mac (cambia si GitHub no tiene libres)
+        type: choice
+        options: [macos-26, macos-26-intel]
+        default: macos-26
 
 permissions:
   contents: read
@@ -14,7 +20,7 @@ concurrency:
 
 jobs:
   subir:
-    runs-on: macos-26
+    runs-on: ${{ inputs.mac }}
     timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
