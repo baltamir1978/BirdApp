@@ -31,7 +31,27 @@ jobs:
             [ -n "${!v}" ] || { echo "::error::Falta el secreto $v"; exit 1; }
           done
           umask 077
-          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc.p8"
+          # Rehace el PEM por si al pegarlo se perdieron cabeceras o saltos de línea.
+          python3 - <<'PY'
+          import base64, os, re, textwrap
+          def cuerpo(t):
+              t = t.replace("\\r", "").replace("\\n", "\n")
+              t = re.sub(r"-+\s*(BEGIN|END)[A-Z ]*-+", "", t)
+              return re.sub(r"[^A-Za-z0-9+/=]", "", t)
+          b = cuerpo(os.environ["ASC_KEY_P8"])
+          try:
+              d = base64.b64decode(b)
+              if d.startswith(b"-----BEGIN"):
+                  b = cuerpo(d.decode())
+          except Exception:
+              pass
+          with open(os.environ["RUNNER_TEMP"] + "/asc.p8", "w") as f:
+              f.write("-----BEGIN PRIVATE KEY-----\n" + "\n".join(textwrap.wrap(b, 64)) + "\n-----END PRIVATE KEY-----\n")
+          PY
+          if ! openssl pkey -in "$RUNNER_TEMP/asc.p8" -noout 2>/dev/null; then
+            echo "::error::ASC_KEY_P8 no contiene una clave .p8 válida (longitud: ${#ASC_KEY_P8} caracteres; lo normal son unos 257)"
+            exit 1
+          fi
           # La última subida desde el Mac fue la 8: la primera de aquí será la 9.
           echo "BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 8))" >> "$GITHUB_ENV"
 
