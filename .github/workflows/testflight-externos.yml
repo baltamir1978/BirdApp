@@ -1,0 +1,59 @@
+name: TestFlight externos
+
+# Tras cada subida correcta, da acceso a la última compilación al grupo
+# "Externos" y la envía a revisión beta si Apple lo pide.
+on:
+  workflow_run:
+    workflows: [TestFlight]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-externos
+  cancel-in-progress: false
+
+jobs:
+  repartir:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 70
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preparar clave
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          umask 077
+          python3 - <<'PY'
+          import base64, os, re, textwrap
+          def cuerpo(t):
+              t = t.replace("\\r", "").replace("\\n", "\n")
+              t = re.sub(r"-+\s*(BEGIN|END)[A-Z ]*-+", "", t)
+              return re.sub(r"[^A-Za-z0-9+/=]", "", t)
+          b = cuerpo(os.environ["ASC_KEY_P8"])
+          try:
+              d = base64.b64decode(b)
+              if d.startswith(b"-----BEGIN"):
+                  b = cuerpo(d.decode())
+          except Exception:
+              pass
+          with open(os.environ["RUNNER_TEMP"] + "/asc.p8", "w") as f:
+              f.write("-----BEGIN PRIVATE KEY-----\n" + "\n".join(textwrap.wrap(b, 64)) + "\n-----END PRIVATE KEY-----\n")
+          PY
+
+      - name: Repartir a Externos
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v"
+          "$RUNNER_TEMP/v/bin/pip" -q install 'pyjwt[crypto]' requests
+          "$RUNNER_TEMP/v/bin/python" Tools/testflight_externos.py
+
+      - name: Borrar la clave
+        if: always()
+        run: rm -f "$RUNNER_TEMP/asc.p8"
